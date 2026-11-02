@@ -171,6 +171,8 @@ const playerState = ref<'idle' | 'connecting' | 'playing' | 'stopped' | 'error'>
 const playerError = ref('');
 const volume = ref(85);
 const userVolumes = ref<Record<string, number>>({});
+const boostedVolumeUserId = '1472397502622859436';
+const userVolumeMax = (userId: string) => (userId === boostedVolumeUserId ? 500 : 200);
 const userVolumesOpen = ref(false);
 const voicePresetOpen = ref(false);
 const talkProcessingOpen = ref(false);
@@ -769,7 +771,7 @@ const ensureUserVolumes = (users: VoiceUser[]) => {
     const storedValue = window.localStorage.getItem(userVolumeStorageKey(user.id));
     const stored = storedValue === null ? Number.NaN : Number(storedValue);
     userVolumes.value[user.id] = Number.isFinite(stored)
-      ? Math.min(200, Math.max(0, Math.round(stored)))
+      ? Math.min(userVolumeMax(user.id), Math.max(0, Math.round(stored)))
       : 100;
   }
 };
@@ -785,7 +787,10 @@ const sendUserVolumes = () => {
 
 const setUserVolume = (userId: string, event: Event) => {
   const target = event.target as HTMLInputElement;
-  const normalized = Math.min(200, Math.max(0, Math.round(Number(target.value) || 0)));
+  const normalized = Math.min(
+    userVolumeMax(userId),
+    Math.max(0, Math.round(Number(target.value) || 0)),
+  );
   userVolumes.value[userId] = normalized;
   window.localStorage.setItem(userVolumeStorageKey(userId), String(normalized));
   sendUserVolumes();
@@ -1455,7 +1460,7 @@ onBeforeUnmount(() => {
             <input
               type="range"
               min="0"
-              max="200"
+              :max="userVolumeMax(user.id)"
               step="5"
               :value="userVolumes[user.id] ?? 100"
               :aria-label="`${user.name}の音量`"

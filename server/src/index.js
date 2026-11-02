@@ -19,6 +19,7 @@ import {
   normalizeDiscordUser,
   verifyDiscordSessionToken,
 } from './discordAuth.js';
+import { parseSourceGains } from './sourceGains.js';
 import { config } from './config.js';
 
 const STREAM_VOICE = 0;
@@ -459,19 +460,6 @@ const parseVoiceUsers = (value) => {
     });
   }
   return users;
-};
-
-const parseSourceGains = (value) => {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return new Map();
-
-  const sourceGains = new Map();
-  for (const [userId, rawGain] of Object.entries(value).slice(0, 100)) {
-    if (!/^\d{1,20}$/.test(userId)) continue;
-    const gain = Number(rawGain);
-    if (!Number.isFinite(gain)) continue;
-    sourceGains.set(`voice-${userId}`, Math.max(0, Math.min(2, gain)));
-  }
-  return sourceGains;
 };
 
 const readJsonBody = (request, limit = 16_384) =>
