@@ -668,6 +668,12 @@ server.on('upgrade', (request, socket, head) => {
 });
 
 wss.on('connection', (ws, _request, url) => {
+  ws.isAlive = true;
+  ws.on('pong', () => {
+    ws.isAlive = true;
+  });
+  ws.on('error', () => ws.terminate());
+
   if (url.pathname === '/ingest') {
     const stream = streamFromIngestUrl(url);
     if (!stream) {
@@ -678,6 +684,8 @@ wss.on('connection', (ws, _request, url) => {
     if (stream.ingestClient) {
       rejectBotChatPosts(stream, 'The Discord Bot connection was replaced. Please try again.');
       stream.ingestClient.close(1012, 'Another ingest client connected for this server.');
+      stream.mixer.clearInputs();
+      stream.soundboardMixer.clearInputs();
     }
 
     stream.ingestClient = ws;
@@ -687,6 +695,7 @@ wss.on('connection', (ws, _request, url) => {
     stream.users = [];
     void configureStreamChatChannel(stream);
     ws.on('message', (message, isBinary) => {
+      if (stream.ingestClient !== ws) return;
       if (!isBinary) {
         try {
           const payload = JSON.parse(message.toString());
@@ -848,7 +857,8 @@ wss.on('connection', (ws, _request, url) => {
   }
 
   if (url.pathname === '/audio') {
-    const stream = resolveAudioStream(url);
+    const requestedId = url.searchParams.get('serverId');
+    const stream = requestedId ? streams.get(requestedId) : resolveAudioStream(url);
     if (!stream) {
       ws.close(1013, 'No Discord server is connected.');
       return;
@@ -870,6 +880,8 @@ wss.on('connection', (ws, _request, url) => {
       JSON.stringify({
         type: 'hello',
         server: publicStreamStatus(stream),
+        heartbeat: true,
+        ingestConnected: stream.ingestClient?.readyState === WebSocket.OPEN,
         sampleRate: SAMPLE_RATE,
         channels: CHANNELS,
       }),
@@ -878,13 +890,25 @@ wss.on('connection', (ws, _request, url) => {
 });
 
 const heartbeat = setInterval(() => {
+  for (const client of wss.clients) {
+    if (client.readyState !== WebSocket.OPEN) continue;
+    if (!client.isAlive) {
+      client.terminate();
+      continue;
+    }
+    client.isAlive = false;
+    client.ping();
+  }
   for (const stream of streams.values()) {
-    stream.mixer.heartbeat();
-    for (const client of stream.chatClients) {
-      if (client.readyState === WebSocket.OPEN) client.ping();
+    const message = JSON.stringify({
+      type: 'audio-heartbeat',
+      ingestConnected: stream.ingestClient?.readyState === WebSocket.OPEN,
+    });
+    for (const client of stream.mixer.clients) {
+      if (client.readyState === WebSocket.OPEN) client.send(message);
     }
   }
-}, 30_000);
+}, 15_000);
 
 const shutdown = async () => {
   clearInterval(heartbeat);

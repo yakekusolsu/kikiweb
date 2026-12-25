@@ -19,10 +19,6 @@ export class AudioMixer {
     if (!(client.kikiwebSourceGains instanceof Map)) {
       client.kikiwebSourceGains = new Map();
     }
-    client.isAlive = true;
-    client.on('pong', () => {
-      client.isAlive = true;
-    });
     client.on('close', () => {
       this.clients.delete(client);
     });
@@ -58,19 +54,6 @@ export class AudioMixer {
 
   clearInputs() {
     this.buffers.clear();
-  }
-
-  heartbeat() {
-    for (const client of this.clients) {
-      if (client.isAlive === false) {
-        client.terminate();
-        this.clients.delete(client);
-        continue;
-      }
-
-      client.isAlive = false;
-      client.ping();
-    }
   }
 
   close() {

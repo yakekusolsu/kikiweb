@@ -228,6 +228,7 @@ class KikiWebConfig:
     listen_watchdog_interval: float = 5.0
     listen_inactivity_timeout: float = 90.0
     relay_connection_max_age: float = 5.5 * 60 * 60
+    relay_send_timeout: float = 10.0
     status_interval: float = 1.0
     queue_size: int = 160
     chat_tts_enabled: bool = True
@@ -1382,6 +1383,8 @@ class KikiWebVoiceRelay:
                 self.ignore_next_after = True
                 self.voice_client.stop_listening()
                 await asyncio.sleep(0.25)
+                if self.closed.is_set() or not self.voice_client or not self.voice_client.is_connected():
+                    return
 
             self.sink = KikiWebAudioSink(self)
             self.voice_client.listen(self.sink, after=self._after_listen)
@@ -1453,18 +1456,21 @@ class KikiWebVoiceRelay:
             if self.closed.is_set() or not self.voice_client or not self.voice_client.is_connected():
                 continue
 
-            if not self._receiver_is_healthy():
-                LOGGER.warning("KikiWeb voice receiver stopped; restarting it.")
-                await self._start_listening()
-                continue
+            try:
+                if not self._receiver_is_healthy():
+                    LOGGER.warning("KikiWeb voice receiver stopped; restarting it.")
+                    await self._start_listening()
+                    continue
 
-            inactive_for = time.monotonic() - self.last_voice_packet_at
-            if inactive_for >= self.config.listen_inactivity_timeout:
-                LOGGER.warning(
-                    "KikiWeb voice receiver produced no PCM for %.0f seconds; refreshing it.",
-                    inactive_for,
-                )
-                await self._start_listening()
+                inactive_for = time.monotonic() - self.last_voice_packet_at
+                if inactive_for >= self.config.listen_inactivity_timeout:
+                    LOGGER.warning(
+                        "KikiWeb voice receiver produced no PCM for %.0f seconds; refreshing it.",
+                        inactive_for,
+                    )
+                    await self._start_listening()
+            except Exception:
+                LOGGER.exception("KikiWeb voice receiver refresh failed; will retry.")
 
     async def _sender_loop(self) -> None:
         while not self.closed.is_set():
@@ -1526,13 +1532,17 @@ class KikiWebVoiceRelay:
                             break
 
                         if now >= next_status_at:
-                            await socket.send_json(self._voice_status())
+                            await asyncio.wait_for(
+                                socket.send_json(self._voice_status()), self.config.relay_send_timeout
+                            )
                             next_status_at = now + self.config.status_interval
 
                         while not self.chat_queue.empty():
                             payload = self.chat_queue.get_nowait()
                             try:
-                                await socket.send_json(payload)
+                                await asyncio.wait_for(
+                                    socket.send_json(payload), self.config.relay_send_timeout
+                                )
                             finally:
                                 self.chat_queue.task_done()
 
@@ -1541,7 +1551,9 @@ class KikiWebVoiceRelay:
                         except asyncio.TimeoutError:
                             continue
                         try:
-                            await socket.send_bytes(frame)
+                            await asyncio.wait_for(
+                                socket.send_bytes(frame), self.config.relay_send_timeout
+                            )
                         finally:
                             self.queue.task_done()
 
@@ -1556,6 +1568,10 @@ class KikiWebVoiceRelay:
                         await asyncio.sleep(self.config.reconnect_delay)
             except asyncio.CancelledError:
                 raise
+            except asyncio.TimeoutError:
+                if not self.closed.is_set():
+                    LOGGER.warning("KikiWeb relay operation timed out; reconnecting.")
+                    await asyncio.sleep(self.config.reconnect_delay)
             except aiohttp.ClientConnectionError as error:
                 if not self.closed.is_set():
                     LOGGER.warning("KikiWeb relay transport closed; reconnecting: %s", error)

@@ -258,6 +258,10 @@ let hideSequenceIndex = 0;
 let hideSequenceStartedAt = 0;
 
 let socket: WebSocket | null = null;
+let listenRetryTimer: number | undefined;
+let listenWatchdogTimer: number | undefined;
+let listenRetryDelay = 1_000;
+let listeningRequested = false;
 let audioContext: AudioContext | null = null;
 let workletNode: AudioWorkletNode | null = null;
 let soundboardWorkletNode: AudioWorkletNode | null = null;
@@ -807,7 +811,7 @@ const fetchStatus = async () => {
     status.value = { ...nextStatus, servers: serverList };
 
     const currentExists = serverList.some((server) => server.id === selectedServerId.value);
-    if (!currentExists) {
+    if (!currentExists && !listeningRequested) {
       selectedServerId.value =
         serverList.find((server) => server.state === 'ready')?.id ?? serverList[0]?.id ?? '';
     }
@@ -822,11 +826,14 @@ const fetchStatus = async () => {
 
 const startListening = async () => {
   stopListening();
+  listeningRequested = true;
+  listenRetryDelay = 1_000;
   playerState.value = 'connecting';
   playerError.value = '';
   bufferMs.value = 0;
   underruns.value = 0;
 
+  let context: AudioContext | undefined;
   try {
     if (!selectedServerId.value) {
       throw new Error('接続中のDiscordサーバーがありません。');
@@ -835,15 +842,20 @@ const startListening = async () => {
       throw new Error('このブラウザは AudioWorklet に対応していません。');
     }
 
-    audioContext = new AudioContext({ sampleRate: 48_000 });
-    await audioContext.audioWorklet.addModule('/kikiweb-audio-worklet.js?v=5');
-    workletNode = new AudioWorkletNode(audioContext, 'kikiweb-pcm-player', {
+    context = new AudioContext({ sampleRate: 48_000 });
+    audioContext = context;
+    await Promise.all([
+      context.resume(),
+      context.audioWorklet.addModule('/kikiweb-audio-worklet.js?v=5'),
+    ]);
+    if (audioContext !== context) return;
+    workletNode = new AudioWorkletNode(context, 'kikiweb-pcm-player', {
       numberOfInputs: 0,
       numberOfOutputs: 1,
       outputChannelCount: [2],
       processorOptions: { sourceSampleRate: 48_000 },
     });
-    soundboardWorkletNode = new AudioWorkletNode(audioContext, 'kikiweb-pcm-player', {
+    soundboardWorkletNode = new AudioWorkletNode(context, 'kikiweb-pcm-player', {
       numberOfInputs: 0,
       numberOfOutputs: 1,
       outputChannelCount: [2],
@@ -851,30 +863,90 @@ const startListening = async () => {
     });
     workletNode.port.postMessage({ type: 'volume', value: volume.value / 100 });
     soundboardWorkletNode.port.postMessage({ type: 'volume', value: volume.value / 100 });
+    for (const node of [workletNode, soundboardWorkletNode]) {
+      node.onprocessorerror = () => {
+        if (audioContext === context) void startListening();
+      };
+    }
     workletNode.port.onmessage = (event) => {
       if (event.data?.type !== 'stats') return;
       bufferMs.value = event.data.bufferMs;
       underruns.value = event.data.underruns;
     };
-    workletNode.connect(audioContext.destination);
-    soundboardWorkletNode.connect(audioContext.destination);
-    await audioContext.resume();
+    workletNode.connect(context.destination);
+    soundboardWorkletNode.connect(context.destination);
+    connectListeningSocket();
+  } catch (error) {
+    if (context && audioContext !== context) return;
+    stopListening();
+    playerState.value = 'error';
+    playerError.value = error instanceof Error ? error.message : String(error);
+  }
+};
 
+const closeListeningSocket = () => {
+  window.clearTimeout(listenWatchdogTimer);
+  const closing = socket;
+  socket = null;
+  if (!closing) return;
+  closing.onmessage = null;
+  closing.onerror = null;
+  closing.onclose = null;
+  closing.close();
+};
+
+const retryListeningSocket = () => {
+  closeListeningSocket();
+  if (!listeningRequested) return;
+  workletNode?.port.postMessage({ type: 'reset' });
+  soundboardWorkletNode?.port.postMessage({ type: 'reset' });
+  playerState.value = 'connecting';
+  window.clearTimeout(listenRetryTimer);
+  listenRetryTimer = window.setTimeout(connectListeningSocket, listenRetryDelay);
+  listenRetryDelay = Math.min(listenRetryDelay * 2, 15_000);
+};
+
+const connectListeningSocket = () => {
+  if (!listeningRequested) return;
+  try {
     const nextSocket = new WebSocket(wsUrl.value);
     socket = nextSocket;
     nextSocket.binaryType = 'arraybuffer';
 
-    nextSocket.onopen = () => {
-      if (socket !== nextSocket) return;
-      playerState.value = 'playing';
-      sendUserVolumes();
+    const retry = () => {
+      if (socket === nextSocket) retryListeningSocket();
     };
+    const expectMessageWithin = (duration: number) => {
+      window.clearTimeout(listenWatchdogTimer);
+      listenWatchdogTimer = window.setTimeout(retry, duration);
+    };
+    expectMessageWithin(15_000);
 
-    nextSocket.onmessage = async (event) => {
+    nextSocket.onmessage = (event) => {
       if (socket !== nextSocket) return;
-      if (typeof event.data === 'string') return;
+      if (typeof event.data === 'string') {
+        try {
+          const message = JSON.parse(event.data);
+          if (message.type === 'hello') {
+            window.clearTimeout(listenWatchdogTimer);
+            listenRetryDelay = 1_000;
+            sendUserVolumes();
+          } else if (message.type !== 'audio-heartbeat') {
+            return;
+          }
+          if (message.heartbeat === true || message.type === 'audio-heartbeat') {
+            expectMessageWithin(45_000);
+          }
+          playerState.value = message.ingestConnected === false ? 'connecting' : 'playing';
+        } catch {
+          // Ignore malformed relay messages.
+        }
+        return;
+      }
 
       const packet = event.data as ArrayBuffer;
+      if (packet.byteLength === 0) return;
+      if (playerState.value === 'connecting') playerState.value = 'playing';
       const firstByte = new Uint8Array(packet, 0, 1)[0];
       const extendedSoundboard = packet.byteLength === 3_849 && firstByte === 1;
       const tagged = packet.byteLength === 3_841 && (firstByte === 0 || firstByte === 1);
@@ -892,33 +964,28 @@ const startListening = async () => {
       );
     };
 
-    nextSocket.onerror = () => {
+    nextSocket.onerror = retry;
+    nextSocket.onclose = (event) => {
       if (socket !== nextSocket) return;
-      playerState.value = 'error';
-      playerError.value = '音声サーバーに接続できませんでした。URL とトークンを確認してください。';
-    };
-
-    nextSocket.onclose = () => {
-      if (socket !== nextSocket) return;
-      if (playerState.value === 'playing' || playerState.value === 'connecting') {
-        playerState.value = 'stopped';
+      if (event.code === 1008) {
+        stopListening();
+        playerState.value = 'error';
+        playerError.value = event.reason || '音声サーバーに接続できませんでした。';
+        return;
       }
+      retry();
     };
   } catch (error) {
+    stopListening();
     playerState.value = 'error';
     playerError.value = error instanceof Error ? error.message : String(error);
   }
 };
 
 const stopListening = () => {
-  if (socket) {
-    socket.onopen = null;
-    socket.onmessage = null;
-    socket.onerror = null;
-    socket.onclose = null;
-    socket.close();
-  }
-  socket = null;
+  listeningRequested = false;
+  window.clearTimeout(listenRetryTimer);
+  closeListeningSocket();
   workletNode?.disconnect();
   workletNode?.port.close();
   workletNode = null;
@@ -1145,7 +1212,7 @@ watch(selectedServerId, (value, previousValue) => {
   if (
     previousValue &&
     value !== previousValue &&
-    (playerState.value === 'playing' || playerState.value === 'connecting')
+    listeningRequested
   ) {
     if (value) {
       void startListening();
@@ -1393,7 +1460,7 @@ onBeforeUnmount(() => {
           <span />
         </div>
         <div>
-          <p class="player-label">{{ playerState === 'playing' ? 'Live audio' : 'Ready to listen' }}</p>
+          <p class="player-label">{{ playerState === 'playing' ? 'Live audio' : playerState === 'connecting' ? '接続中' : 'Ready to listen' }}</p>
           <p class="player-copy">
             {{
               selectedServer
